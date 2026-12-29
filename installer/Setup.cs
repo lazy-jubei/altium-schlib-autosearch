@@ -107,8 +107,39 @@ namespace LibrarySearchPathsSetup {
   }
   static void RequirePlainPath(string path){
    for(string here=Path.GetFullPath(path);!String.IsNullOrEmpty(here);here=Path.GetDirectoryName(here)){
-    if((Directory.Exists(here)||File.Exists(here))&&(File.GetAttributes(here)&FileAttributes.ReparsePoint)!=0)throw new InvalidDataException("Linked or redirected installation paths are not supported: "+here);
+    try{
+     if((File.GetAttributes(here)&FileAttributes.ReparsePoint)!=0)throw new InvalidDataException("Linked or redirected paths are not supported: "+here);
+    }catch(FileNotFoundException){}catch(DirectoryNotFoundException){}
    }
+  }
+  // CM command-line callers must supply a new local text report. Never reopen
+  // the path to write a result and never write an error to a rejected path.
+  internal static FileStream ReserveCMLog(string path,string targetRoot){
+   if(String.IsNullOrWhiteSpace(path)||path.Length<4||!Char.IsLetter(path[0])||path[1]!=':'||(path[2]!='\\'&&path[2]!='/'))
+    throw new InvalidDataException("Choose a new absolute local .txt or .log file.");
+   foreach(string part in path.Substring(3).Split(new[]{'\\','/'})){
+    if(String.IsNullOrWhiteSpace(part)||part.EndsWith(".")||part.EndsWith(" ")||part.IndexOfAny(Path.GetInvalidFileNameChars())>=0)
+     throw new InvalidDataException("Ambiguous or unsupported log path.");
+    string stem=part.Split('.')[0].TrimEnd().ToUpperInvariant();
+    if(new[]{"CON","PRN","AUX","NUL","CONIN$","CONOUT$","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"}.Contains(stem))
+     throw new InvalidDataException("Device names are not supported as log paths.");
+   }
+   string full=Path.GetFullPath(path);
+   string ext=Path.GetExtension(full);
+   if(!ext.Equals(".txt",StringComparison.OrdinalIgnoreCase)&&!ext.Equals(".log",StringComparison.OrdinalIgnoreCase))
+    throw new InvalidDataException("Log destination must end in .txt or .log.");
+   if(new DriveInfo(Path.GetPathRoot(full)).DriveType!=DriveType.Fixed)throw new InvalidDataException("Log destination must be on a fixed local drive.");
+   string parent=Path.GetDirectoryName(full);
+   if(!Directory.Exists(parent))throw new DirectoryNotFoundException("The log parent folder must already exist.");
+   string target=CanonicalRoot(targetRoot);
+   if(IsInside(full,target)||IsInside(full,CMStateFolder(target)))
+    throw new InvalidDataException("Keep logs outside the selected application and add-on state folders.");
+   RequirePlainPath(full);
+   // CreateNew is atomic and fails for every existing file, link or directory.
+   return new FileStream(full,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+  }
+  static bool IsInside(string path,string root){
+   return path.Equals(root,StringComparison.OrdinalIgnoreCase)||path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase);
   }
   internal static void RequireClosed(){if(Process.GetProcessesByName("X2").Length!=0||Process.GetProcessesByName("CircuitMaker").Length!=0)throw new InvalidOperationException("Save your work and close Altium and all CircuitMaker windows, then try again. The installer will not close them for you.");}
   internal static bool HasOwnedLibraries(string destination){
@@ -190,36 +221,37 @@ namespace LibrarySearchPathsSetup {
    if(File.Exists(ownership))File.Copy(ownership,Path.Combine(backup,"installed.json"));
    var next=CMFiles.ToDictionary(f=>f,f=>Hash(payload[f]));
    byte[] marker=Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(next));
-   // Write both payloads before replacing any live file. The journal prevents
-   // blind adoption after abrupt process termination.
+   // Record the backups before sequential live changes. A controlled failure
+   // rolls back completed replacements; an abrupt stop leaves the journal.
    using(var pending=new FileStream(journal,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
     byte[] data=Encoding.UTF8.GetBytes(backup);pending.Write(data,0,data.Length);pending.Flush(true);
    }
    var changed=new List<string>();
    try{
     if(!remove){
-     foreach(string file in CMFiles)WriteAtomic(Path.Combine(destination,file),payload[file],()=>changed.Add(file));
+     foreach(string file in CMFiles)WriteAtomic(Path.Combine(destination,file),payload[file],()=>changed.Add(file),RequireClosed);
      // Names are in the extension-owned per-installation data directory, not System.
      WriteAtomic(Path.Combine(stateFolder,"README.md"),payload["README.md"]);
      WriteAtomic(Path.Combine(stateFolder,"LICENSE"),payload["LICENSE"]);
      WriteAtomic(ownership,marker);
     }else{
-     foreach(string file in CMFiles){File.Delete(Path.Combine(destination,file));changed.Add(file);}
+     foreach(string file in CMFiles){RequireClosed();File.Delete(Path.Combine(destination,file));changed.Add(file);}
      File.Delete(ownership);
     }
     File.Delete(journal);
    }catch{
     bool rollback=true;
-    foreach(string file in changed)try{string path=Path.Combine(destination,file);if(old.ContainsKey(file))WriteAtomic(path,File.ReadAllBytes(Path.Combine(backup,file)));else if(File.Exists(path))File.Delete(path);}catch{rollback=false;}
+    foreach(string file in changed)try{RequireClosed();string path=Path.Combine(destination,file);if(old.ContainsKey(file))WriteAtomic(path,File.ReadAllBytes(Path.Combine(backup,file)),null,RequireClosed);else if(File.Exists(path))File.Delete(path);}catch{rollback=false;}
     try{if(old.Count>0)WriteAtomic(ownership,File.ReadAllBytes(Path.Combine(backup,"installed.json")));else if(File.Exists(ownership))File.Delete(ownership);}catch{rollback=false;}
     if(rollback)File.Delete(journal);
     throw;
    }
    return (remove?"Removed this CircuitMaker add-on. Other installation files and settings were retained.":"Installed in the selected CircuitMaker folder only. Reopen it, choose Panels > Library Search Paths, and enable discovery if Search Paths is available.")+Environment.NewLine+"Backup: "+backup;
   }
-  static void WriteAtomic(string path,byte[] data,Action after=null){
+  static void WriteAtomic(string path,byte[] data,Action after=null,Action before=null){
    RequirePlainPath(path);string tmp=path+".schlib-"+Guid.NewGuid().ToString("N")+".tmp";
    try{using(var stream=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){stream.Write(data,0,data.Length);stream.Flush(true);}
+    if(before!=null)before();
     if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
     if(after!=null)after();
    }finally{if(File.Exists(tmp))File.Delete(tmp);}
@@ -249,7 +281,7 @@ namespace LibrarySearchPathsSetup {
  internal sealed class SetupForm:Form {
   readonly ComboBox target=new ComboBox();readonly TextBox status=new TextBox();readonly Button install=new Button(),remove=new Button();
   public SetupForm(){
-   Text="Library Search Paths Setup";ClientSize=new Size(580,350);FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;Font=new Font("Segoe UI",9F);
+   Text="Library Search Paths Setup 1.2.0 preview.1";ClientSize=new Size(580,350);FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;Font=new Font("Segoe UI",9F);
    Controls.Add(new Label{Text="Library Search Paths",Font=new Font("Segoe UI",17F,FontStyle.Bold),AutoSize=true,Left=20,Top=18});
    Controls.Add(new Label{Text="Adds schematic libraries from existing project search paths.",AutoSize=true,Left=22,Top=58});
    Controls.Add(new Label{Text="Select Altium Designer or CircuitMaker installation",AutoSize=true,Left=22,Top=100});
@@ -265,12 +297,38 @@ namespace LibrarySearchPathsSetup {
   void Run(bool uninstall){try{Engine.RequireClosed();var chosen=(Target)target.SelectedItem;if(chosen==null)throw new InvalidOperationException("Choose an installation first.");status.Text=Engine.Apply(chosen,Engine.Destination(chosen),uninstall);}catch(UnauthorizedAccessException){status.Text="Windows denied write access. Close this installer, right-click it and choose Run as administrator.";}catch(Exception e){status.Text=e.Message;}}
  }
  internal static class Program {
+  // CLI result codes: 0=successful operation and report, 1=refusal/error,
+  // 2=operation succeeded but writing its reserved report failed. In case 2,
+  // do not retry blindly; inspect the target in the interactive installer.
+  static int RunCMCommand(string[] args){
+   FileStream report;
+   try{report=Engine.ReserveCMLog(args[2],args[1]);}
+   catch(Exception e){TryConsoleError(e.Message);return 1;}
+   bool completed=false;string message;
+   try{
+    Engine.RequireClosed();var chosen=Engine.IdentifyCM(args[1]);
+    message=Engine.Apply(chosen,Engine.Destination(chosen),args[0]=="--remove-circuitmaker");
+    completed=true;
+   }catch(Exception e){message="ERROR: "+e;}
+   bool logged=false;
+   try{
+    byte[] bytes=new UTF8Encoding(false).GetBytes(message+Environment.NewLine);
+    report.Write(bytes,0,bytes.Length);report.Flush(true);logged=true;
+   }catch(Exception e){TryConsoleError("Report write failed: "+e.Message);}
+   finally{try{report.Dispose();}catch(Exception e){logged=false;TryConsoleError("Report close failed: "+e.Message);}}
+   if(completed&&!logged){TryConsoleError("Operation succeeded; report unavailable. Do not retry blindly.");return 2;}
+   return completed?0:1;
+  }
+  static void TryConsoleError(string message){try{Console.Error.WriteLine(message);}catch{}}
   [STAThread] static int Main(string[] args){
+   // Handle all CM CLI outcomes separately. The legacy error handler below
+   // must never open or overwrite a CM report path.
+   if(args.Length>0&&(args[0]=="--install-circuitmaker"||args[0]=="--remove-circuitmaker")){
+    if(args.Length!=3){TryConsoleError("Expected target installation and new report path.");return 1;}
+    return RunCMCommand(args);
+   }
    try {
     if(args.Length==2&&args[0]=="--self-test"){Engine.SelfTest(args[1]);return 0;}
-    if(args.Length==3&&(args[0]=="--install-circuitmaker"||args[0]=="--remove-circuitmaker")){
-     Engine.RequireClosed();var chosen=Engine.IdentifyCM(args[1]);string message=Engine.Apply(chosen,Engine.Destination(chosen),args[0]=="--remove-circuitmaker");File.WriteAllText(args[2],message);return 0;
-    }
     if(args.Length==3&&(args[0]=="--install"||args[0]=="--remove")){
      Engine.RequireClosed();var target=Engine.Discover().SingleOrDefault(t=>String.Equals(t.RegistryPath,args[1],StringComparison.OrdinalIgnoreCase));if(target==null)throw new InvalidOperationException("Unknown or unsupported Altium installation.");
      string message=Engine.Apply(target,Engine.DefaultDestination,args[0]=="--remove");File.WriteAllText(args[2],message);return 0;

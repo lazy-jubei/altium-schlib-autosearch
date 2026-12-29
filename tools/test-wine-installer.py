@@ -83,7 +83,37 @@ def main():
     cmd("ad-self-test",["--self-test",win("ad-fixture")])
     assert "PASS" in (fixture/"ad-fixture/result.txt").read_text()
     extras="CircuitMaker-Extras";stock="Stock/CM2"
+    # Refuse preexisting logs without writing any result or touching the target.
+    existing=fixture/"existing-report.txt"
+    existing.write_bytes(b"retain existing user file")
+    cmd("existing-log-install-refusal",["--install-circuitmaker",win(extras),win(existing.name)],False)
+    assert existing.read_bytes()==b"retain existing user file"
+    assert hashes(fixture/extras)==baseline[extras]
+    for label,path in (
+        ("inside-target-log-refusal",win(extras+"/new-report.txt")),
+        ("relative-log-refusal","relative.txt"),
+        ("device-log-refusal",win("NUL.txt")),
+        ("parent-missing-log-refusal",win("not-present/new-report.txt")),
+        ("ads-log-refusal",win("existing-report.txt:alternate.log")),
+        ("unsupported-extension-refusal",win("new-report.dll")),
+        ("network-log-refusal",r"\\invalid-network-share\tmp\report.txt"),
+        ("traversal-log-refusal",win("Stock") + r"\..\report.txt")):
+        cmd(label,["--install-circuitmaker",win(extras),path],False)
+        assert hashes(fixture/extras)==baseline[extras]
+        assert existing.read_bytes()==b"retain existing user file"
+    # An existing link must never be reopened for writing. Windows reparse
+    # paths are additionally rejected by the CLR File.GetAttributes gate.
+    (fixture/"existing-link.txt").symlink_to(existing)
+    cmd("existing-link-log-refusal",["--install-circuitmaker",win(extras),win("existing-link.txt")],False)
+    assert existing.read_bytes()==b"retain existing user file"
+    assert hashes(fixture/extras)==baseline[extras]
+    plain=fixture/"plain-log-parent";plain.mkdir()
+    (fixture/"linked-log-parent").symlink_to(plain,target_is_directory=True)
+    cmd("linked-parent-log-refusal",["--install-circuitmaker",win(extras),win("linked-log-parent/new.txt")],False)
+    assert not list(plain.iterdir())
+    assert hashes(fixture/extras)==baseline[extras]
     action("extras-install","install",extras)
+    assert "Installed in the selected CircuitMaker folder only." in (fixture/"extras-install.txt").read_text()
     assert hashes(fixture/extras)==dict(baseline[extras],**desired)
     assert hashes(fixture/stock)==baseline[stock]
     state=statefolder(extras)
@@ -97,6 +127,9 @@ def main():
     action("stock-install","install",stock)
     assert statefolder(stock)!=state
     assert hashes(fixture/stock)==dict(baseline[stock],**desired)
+    assert hashes(fixture/extras)==dict(baseline[extras],**desired)
+    cmd("existing-log-remove-refusal",["--remove-circuitmaker",win(extras),win(existing.name)],False)
+    assert existing.read_bytes()==b"retain existing user file"
     assert hashes(fixture/extras)==dict(baseline[extras],**desired)
 
     (state/"state.json").write_text(json.dumps({"Enabled":True,"OwnedLibraries":["dummy.SchLib"]}))
@@ -139,6 +172,7 @@ def main():
     action("extras-remove-idempotent","remove",extras)
     action("stock-remove","remove",stock)
     assert hashes(fixture/stock)==baseline[stock]
+    assert "Removed this CircuitMaker add-on" in (fixture/"stock-remove.txt").read_text()
     assert hashes_for_vendor(a.circuitmaker_root)==orig
     (work/"result.txt").write_text("\n".join(["PASS: "+r for r in results]+["PASS: exact file preservation, independent stock/Extras paths and state, rollback, local vendor fixture never modified"]))
     print((work/"result.txt").read_text())

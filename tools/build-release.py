@@ -122,7 +122,7 @@ def main():
     manifest.write_text('namespace LibrarySearchPathsSetup { internal static class PayloadManifest { internal const string Sha256="' + digest + '"; } }')
     installer_refs = fx_refs + [args.framework_dir / (name + ".dll") for name in
                                ("System.Xml.Linq", "System.Xml", "System.IO.Compression")]
-    compile(dest / "SchLibSearchPaths-Setup-1.2.0.exe", "anycpu", installer_refs,
+    compile(dest / "SchLibSearchPaths-Setup-1.2.0-preview.1.exe", "anycpu", installer_refs,
             [ROOT / "installer/Setup.cs", manifest], "/target:winexe", "/resource:" + str(payload)+",payload.zip")
 
 
