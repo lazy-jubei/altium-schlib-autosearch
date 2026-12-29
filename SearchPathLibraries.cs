@@ -5,19 +5,25 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+#if CIRCUITMAKER
+using System.Web.Script.Serialization;
+using System.Security.Cryptography;
+using System.Text;
+#else
 using System.Text.Json;
+#endif
 using System.Windows.Forms;
 using DXP;
 using RT_IntegratedLibrary;
 
 [assembly: ComVisible(true)]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace CSharpPlugin {
  [ComVisible(true),ClassInterface(ClassInterfaceType.None)]
  public sealed class PluginFactory {
   public object InvokePluginFactory(IClient client) {
-   string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Altium","SchLibSearchPaths");
+   string path=SchLibSearchPaths.Service.Folder;
    Directory.CreateDirectory(path);File.AppendAllText(Path.Combine(path,"activity.log"),DateTime.Now.ToString("s")+" Factory entered\n");
    return new SchLibSearchPaths.LibraryModule(client);
   }
@@ -37,7 +43,7 @@ namespace SchLibSearchPaths {
    timer.Tick+=(s,e)=>Service.Tick();
    timer.Start();
   }
-  protected override IServerDocument NewDocumentInstance(string kind,string filename)=>null;
+  protected override IServerDocument NewDocumentInstance(string kind,string filename){return null;}
   protected override IServerView CreateServerViewImpl(string name) {
    if(name!=Name)return null;
    if(panel==null){panel=new LibraryPanelView(new LibraryPanel());AddView(panel);}
@@ -49,17 +55,42 @@ namespace SchLibSearchPaths {
    ((CommandLauncher)CommandLauncher).RegisterCommand("Status",new CommandProc(Status));
    ((CommandLauncher)CommandLauncher).RegisterCommand("ShowPanel",new CommandProc(ShowPanel));
   }
-  void Refresh(IServerDocumentView v,ref string p){Service.Enable();Service.Sync(true);}
+  void Refresh(IServerDocumentView v,ref string p){
+#if CIRCUITMAKER
+   try{Service.Enable();Service.Sync(true);}catch(Exception e){MessageBox.Show(e.Message,"Library Search Paths");}
+#else
+   Service.Enable();Service.Sync(true);
+#endif
+  }
   void Disable(IServerDocumentView v,ref string p){Service.Disable();}
   void Status(IServerDocumentView v,ref string p){MessageBox.Show(Service.StatusText(),"Project Search Path Symbols");}
   void ShowPanel(IServerDocumentView v,ref string p){client.GetGUIManager().SetPanelVisibleInCurrentForm(Name,true);client.GetGUIManager().SetPanelActiveInCurrentForm(Name);}
  }
  public sealed class Settings {
-  public bool Enabled {get;set;}=true;
-  public List<string> OwnedLibraries {get;set;}=new();
+  public bool Enabled {get;set;}
+  public List<string> OwnedLibraries {get;set;}
+  public Settings(){
+#if CIRCUITMAKER
+   Enabled=false;
+#else
+   Enabled=true;
+#endif
+   OwnedLibraries=new List<string>();
+  }
  }
  public static class Service {
-  static readonly string Folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Altium","SchLibSearchPaths");
+  internal static readonly string Folder=StateFolder();
+  static string StateFolder() {
+#if CIRCUITMAKER
+   // Do not share extension state or ownership across stock and Extras binaries.
+   string root=Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
+   string identity;
+   using(var sha=SHA256.Create())identity=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar).ToUpperInvariant()))).Replace("-","");
+   return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Altium","SchLibSearchPaths-CircuitMaker",identity);
+#else
+   return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Altium","SchLibSearchPaths");
+#endif
+  }
   static readonly string StateFile=Path.Combine(Folder,"state.json");
   static readonly string LogFile=Path.Combine(Folder,"activity.log");
   static Settings state;
@@ -71,22 +102,38 @@ namespace SchLibSearchPaths {
    if(initialized)return;
    Directory.CreateDirectory(Folder);
    if(File.Exists(StateFile)) {
-    try {state=JsonSerializer.Deserialize<Settings>(File.ReadAllText(StateFile)) ?? throw new InvalidDataException("Empty state");}
+    try {
+#if CIRCUITMAKER
+     state=new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(StateFile));
+#else
+     state=JsonSerializer.Deserialize<Settings>(File.ReadAllText(StateFile));
+#endif
+     if(state==null)throw new InvalidDataException("Empty state");
+    }
     catch(Exception e){state=new Settings {Enabled=false};Log("Invalid ownership state; synchronization disabled: "+e.Message);}
    } else state=new Settings();
-   state.OwnedLibraries=state.OwnedLibraries?.Distinct(cmp).ToList()??new();
+   state.OwnedLibraries=state.OwnedLibraries==null?new List<string>():state.OwnedLibraries.Distinct(cmp).ToList();
    initialized=true;Log("Loaded; enabled="+state.Enabled+"; owned="+state.OwnedLibraries.Count);
   }
   public static bool Enabled {get{Initialize();return state.Enabled;}}
   public static string Summary {get{Initialize();return lastStatus;}}
-  public static string ActiveProject => lastProject;
-  public static void Enable(){Initialize();EnsureSearchPathsOption();state.Enabled=true;SaveState();lastFingerprint="";nextScan=DateTime.MinValue;}
+  public static string ActiveProject {get{return lastProject;}}
+  public static void Enable(){Initialize();
+#if CIRCUITMAKER
+   if(!EnsureSearchPathsOption())throw new InvalidOperationException("CircuitMaker has not enabled Project Options > Search Paths. Enable it through its normal project settings first; this extension cannot enable hidden features.");
+#else
+   EnsureSearchPathsOption();
+#endif
+   state.Enabled=true;SaveState();lastFingerprint="";nextScan=DateTime.MinValue;
+  }
   public static bool EnsureSearchPathsOption() {
    const string key="UI.ProjectOptions.SearchPaths";
    var client=Altium.Dxp.Interfaces.DxpImports.ClientApiGetClientInterface();
-   var options=client?.GetInternalOptions();
+   var options=client==null?null:client.GetInternalOptions();
    if(options==null||!options.OptionExists(key))return false;
+#if !CIRCUITMAKER
    if(!options.ReadBoolean(key)){options.WriteBoolean(key,true);client.SetPreferencesChanged(true);Log("Enabled "+key);}
+#endif
    optionChecked=options.ReadBoolean(key);return optionChecked;
   }
   public static void Tick() {
@@ -95,18 +142,23 @@ namespace SchLibSearchPaths {
    if(client==null||!client.IsInitialized()||client.IsQuitting()||client.GetProcessControl().GetProcessDepth()>0)return;
    nextScan=DateTime.UtcNow.AddSeconds(5);Sync(false);
   }
-  static IIntegratedLibraryManager Manager() => (IIntegratedLibraryManager)typeof(IntegratedLibrary.GlobalVars).Assembly.GetType("EDP.Utils").GetMethod("LoadIntegratedLibraryManager").Invoke(null,null);
-  static HashSet<string> Installed(IIntegratedLibraryManager manager) => new(Enumerable.Range(0,manager.InstalledLibraryCount()).Select(manager.InstalledLibraryPath),cmp);
+  static IIntegratedLibraryManager Manager(){return (IIntegratedLibraryManager)typeof(IntegratedLibrary.GlobalVars).Assembly.GetType("EDP.Utils").GetMethod("LoadIntegratedLibraryManager").Invoke(null,null);}
+  static HashSet<string> Installed(IIntegratedLibraryManager manager){return new HashSet<string>(Enumerable.Range(0,manager.InstalledLibraryCount()).Select(manager.InstalledLibraryPath),cmp);}
   public static void Sync(bool force) {
    Initialize();if(inside||!state.Enabled)return;
    inside=true;var sw=Stopwatch.StartNew();
    try {
+#if CIRCUITMAKER
+    // Recheck every time; a user can disable search paths after opting in.
+    if(!EnsureSearchPathsOption()){lastStatus="Project Search Paths is disabled or unavailable.";lastFingerprint="";return;}
+#else
     if(!optionChecked)EnsureSearchPathsOption();
+#endif
     var ws=EDP.GlobalVars.EDPWorkspace;
-    var project=ws?.DM_FocusedProject();
+    var project=ws==null?null:ws.DM_FocusedProject();
     // Do not clear ownership during a transient focus change while projects load.
-    if(project==null&&ws?.DM_ProjectCount()>0)return;
-    string projectPath=project?.DM_ProjectFullPath()??"";
+    if(project==null&&ws!=null&&ws.DM_ProjectCount()>0)return;
+    string projectPath=project==null?"":(project.DM_ProjectFullPath()??"");
     // Startup and library editors can temporarily focus the Free Documents pseudo-project.
     // Preserve registrations until a real project becomes focused instead of remove/re-add churn.
     if(project!=null&&!Path.IsPathRooted(projectPath))return;
@@ -155,6 +207,9 @@ namespace SchLibSearchPaths {
    state.Enabled=false;SaveState();inside=true;
    // Leave Altium's Search Paths tab available; do not undo a user's preference.
    try {
+#if CIRCUITMAKER
+    if(state.OwnedLibraries.Count==0){lastFingerprint="";lastStatus="Disabled; no registrations owned.";return;}
+#endif
     var manager=Manager();var installed=Installed(manager);
     foreach(string file in state.OwnedLibraries.ToArray()) {
      if(installed.Contains(file))manager.UninstallLibrary(file);
@@ -168,7 +223,13 @@ namespace SchLibSearchPaths {
   }
   public static string StatusText(){Initialize();return "Enabled: "+state.Enabled+"\nProject: "+lastProject+"\n"+lastStatus+"\n\nReads the existing Project Options > Search Paths. Original library files are not modified.\nLog: "+LogFile;}
   static void SaveState() {
-   string temp=StateFile+".new";File.WriteAllText(temp,JsonSerializer.Serialize(state,new JsonSerializerOptions{WriteIndented=true}));File.Move(temp,StateFile,true);
+   string temp=StateFile+".new";
+#if CIRCUITMAKER
+   File.WriteAllText(temp,new JavaScriptSerializer().Serialize(state));
+   if(File.Exists(StateFile))File.Replace(temp,StateFile,null);else File.Move(temp,StateFile);
+#else
+   File.WriteAllText(temp,JsonSerializer.Serialize(state,new JsonSerializerOptions{WriteIndented=true}));File.Move(temp,StateFile,true);
+#endif
   }
   static void Log(string text){try{File.AppendAllText(LogFile,DateTime.Now.ToString("s")+" "+text+Environment.NewLine);}catch{}}
  }
